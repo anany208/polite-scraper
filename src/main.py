@@ -1,15 +1,38 @@
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import time
+from typing import Optional
 from urllib.parse import urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 USER_AGENT = "FlyRankInternship-A9/1.0 (+https://github.com/anany208/polite-scraper)"
 TIMEOUT_SECONDS = 10
 CACHE_DIR = Path("cache")
+OUTPUT_DIR = Path("output")
 START_URL = "https://books.toscrape.com/catalogue/page-1.html"
+
+
+class BookRecord(BaseModel):
+    title: str = Field(min_length=1)
+    product_url: str
+    price_text: str = Field(min_length=1)
+    price_gbp: float = Field(gt=0)
+    availability_text: str = Field(min_length=1)
+    rating_text: str = Field(min_length=1)
+    description: Optional[str] = None
+    source_page: str
+    fetched_at: str
+
+    @field_validator("product_url", "source_page")
+    @classmethod
+    def must_be_https(cls, v: str) -> str:
+        if not v.startswith("https://"):
+            raise ValueError("URL must start with https://")
+        return v
 
 
 def fetch_page(url: str, cache_rel_path: str, delay: float = 0.5) -> tuple[str, bool]:
@@ -103,18 +126,51 @@ def extract_book_record(html: str, product_url: str, source_page: str, fetched_a
     }
 
 
-def scrape_details(discovered: list[tuple[str, str]]) -> list[dict]:
-    records: list[dict] = []
-    for book_url, source_page in discovered:
+def parse_price_gbp(price_text: str) -> float:
+    """Normalizes '£51.77' into float 51.77."""
+    match = re.search(r"(\d+(?:\.\d+)?)", price_text)
+    if not match:
+        raise ValueError(f"Cannot parse numeric price from '{price_text}'")
+    return round(float(match.group(1)), 2)
+
+
+def normalize_and_validate(raw_records: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Validates records via Pydantic and deduplicates by canonical product_url."""
+    valid_by_url: dict[str, dict] = {}
+    errors: list[dict] = []
+
+    for raw in raw_records:
+        try:
+            candidate = {**raw, "price_gbp": parse_price_gbp(raw.get("price_text", ""))}
+            validated = BookRecord(**candidate)
+            record_dict = validated.model_dump()
+            valid_by_url[record_dict["product_url"]] = record_dict
+        except (ValueError, ValidationError) as exc:
+            errors.append({"raw": raw, "reason": str(exc)})
+
+    return list(valid_by_url.values()), errors
+
+
+def write_outputs(books: list[dict], errors: list[dict]) -> None:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    books_path = OUTPUT_DIR / "books.json"
+    errors_path = OUTPUT_DIR / "errors.json"
+    books_path.write_text(json.dumps(books, indent=2, ensure_ascii=False), encoding="utf-8")
+    errors_path.write_text(json.dumps(errors, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def main() -> None:
+    book_links = discover_books(max_pages=3)
+    raw_records: list[dict] = []
+    for book_url, source_page in book_links:
         fetched_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         html, _ = fetch_page(book_url, book_cache_name(book_url), delay=0.5)
-        record = extract_book_record(html, book_url, source_page, fetched_at)
-        records.append(record)
-    return records
+        raw_records.append(extract_book_record(html, book_url, source_page, fetched_at))
+
+    valid_books, errors = normalize_and_validate(raw_records)
+    write_outputs(valid_books, errors)
+    print(f"valid_records={len(valid_books)}, invalid_records={len(errors)}")
 
 
 if __name__ == "__main__":
-    book_links = discover_books(max_pages=3)
-    raw_records = scrape_details(book_links)
-    print(json.dumps(raw_records[0], indent=2, ensure_ascii=False))
-    print(f"detail_pages={len(raw_records)}")
+    main()
